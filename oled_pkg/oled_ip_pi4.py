@@ -255,7 +255,7 @@ class OledDisplay(Node):
 
         draw.text(
             (left_margin, top_margin + line_spacing * 4),
-            self.battery_text(),
+            "  " + self.battery_text(),
             font=font,
             fill=255
         )
