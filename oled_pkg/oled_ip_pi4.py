@@ -1,9 +1,15 @@
 #!/usr/bin/env python3
 
-import time
+import math
 import subprocess
-import signal
-import sys
+import time
+
+import rclpy
+from rclpy.clock import Clock, ClockType
+from rclpy.executors import ExternalShutdownException
+from rclpy.node import Node
+from rclpy.qos import DurabilityPolicy, QoSProfile, ReliabilityPolicy
+from sensor_msgs.msg import BatteryState
 
 from luma.core.interface.serial import i2c
 from luma.oled.device import sh1106
@@ -44,26 +50,8 @@ except:
 # -------------------------------------------------
 
 left_margin = 2
-top_margin = 3
-line_spacing = 15
-
-# -------------------------------------------------
-# Graceful Shutdown
-# -------------------------------------------------
-
-running = True
-
-def signal_handler(sig, frame):
-    global running
-
-    print("\nStopping OLED updater...")
-    print("Leaving last frame on OLED.")
-
-    running = False
-
-
-signal.signal(signal.SIGINT, signal_handler)
-signal.signal(signal.SIGTERM, signal_handler)
+top_margin = 1
+line_spacing = 12
 
 # -------------------------------------------------
 # Helper Functions
@@ -179,71 +167,115 @@ def get_temperature():
 # Main Loop
 # -------------------------------------------------
 
-prev_idle, prev_total = read_cpu_times()
+class OledDisplay(Node):
+    def __init__(self):
+        super().__init__("oled_display")
+        self.latest_battery = None
+        self.prev_idle, self.prev_total = read_cpu_times()
+        self.create_subscription(
+            BatteryState,
+            "/battery_state",
+            self.on_battery_state,
+            QoSProfile(
+                depth=1,
+                reliability=ReliabilityPolicy.BEST_EFFORT,
+                durability=DurabilityPolicy.VOLATILE,
+            ),
+        )
+        self.create_timer(1.0, self.refresh_display, clock=Clock(clock_type=ClockType.STEADY_TIME))
 
-while running:
+    def on_battery_state(self, msg):
+        self.latest_battery = (msg, time.monotonic())
 
-    # Clear framebuffer
-    draw.rectangle(
-        (0, 0, width, height),
-        outline=0,
-        fill=0
-    )
+    def battery_text(self):
+        if self.latest_battery is None:
+            return "B: --%"
 
-    # Read system data
-    network = get_wifi_ssid()
-    ip = get_ip()
-    mem = get_memory()
+        msg, received_at = self.latest_battery
+        percentage = msg.percentage
+        if (
+            time.monotonic() - received_at >= 5.0
+            or not msg.present
+            or not math.isfinite(percentage)
+            or not 0.0 <= percentage <= 1.0
+        ):
+            return "B: --%"
 
-    cpu, prev_idle, prev_total = get_cpu_usage(
-        prev_idle,
-        prev_total
-    )
+        percent = max(0, min(100, math.floor(percentage * 100 + 0.5)))
+        return f"B: {percent}%"
 
-    temp = get_temperature()
+    def refresh_display(self):
+        # Clear framebuffer
+        draw.rectangle(
+            (0, 0, width, height),
+            outline=0,
+            fill=0
+        )
 
-    # Draw lines
-    draw.text(
-        (left_margin, top_margin),
-        network,
-        font=font,
-        fill=255
-    )
+        # Read system data
+        network = get_wifi_ssid()
+        ip = get_ip()
+        mem = get_memory()
 
-    draw.text(
-        (left_margin, top_margin + line_spacing),
-        ip,
-        font=font,
-        fill=255
-    )
+        cpu, self.prev_idle, self.prev_total = get_cpu_usage(
+            self.prev_idle,
+            self.prev_total
+        )
 
-    draw.text(
-        (left_margin, top_margin + line_spacing * 2),
-        mem,
-        font=font,
-        fill=255
-    )
+        temp = get_temperature()
 
-    draw.text(
-        (left_margin, top_margin + line_spacing * 3),
-        "  " + cpu + " " + temp,
-        font=font,
-        fill=255
-    )
+        # Draw lines
+        draw.text(
+            (left_margin, top_margin),
+            network,
+            font=font,
+            fill=255
+        )
 
-    # Update OLED
-    device.display(image)
+        draw.text(
+            (left_margin, top_margin + line_spacing),
+            ip,
+            font=font,
+            fill=255
+        )
 
-    time.sleep(1)
+        draw.text(
+            (left_margin, top_margin + line_spacing * 2),
+            mem,
+            font=font,
+            fill=255
+        )
 
-# -------------------------------------------------
-# Final Exit
-# -------------------------------------------------
+        draw.text(
+            (left_margin, top_margin + line_spacing * 3),
+            "  " + cpu + " " + temp,
+            font=font,
+            fill=255
+        )
 
-# Send final frame one last time
-device.display(image)
+        draw.text(
+            (left_margin, top_margin + line_spacing * 4),
+            self.battery_text(),
+            font=font,
+            fill=255
+        )
 
-print("OLED stopped. Last frame preserved.")
+        # Update OLED
+        device.display(image)
 
-# EXIT NORMALLY
-sys.exit(0)
+
+def main():
+    rclpy.init()
+    node = OledDisplay()
+    try:
+        node.refresh_display()
+        rclpy.spin(node)
+    except (KeyboardInterrupt, ExternalShutdownException):
+        pass
+    finally:
+        node.destroy_node()
+        rclpy.try_shutdown()
+
+
+if __name__ == "__main__":
+    main()
